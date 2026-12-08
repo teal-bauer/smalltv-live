@@ -4,6 +4,13 @@ Open firmware that turns the GeekMagic SmallTV-Ultra into a live Wi-Fi display, 
 
 <p align="center"><img src="docs/screen.gif" width="320" alt="SmallTV Live screen: clock, weather with an animated Boston terrier, Claude usage rings"></p>
 
+> **This is a fork of [synack1337/smalltv-live](https://github.com/synack1337/smalltv-live)** with two firmware additions. The host app, protocol and install steps are unchanged unless noted. Both additions are optional and off the wire unless you use them.
+>
+> - **Pull mode** ([docs/pull.md](docs/pull.md)): the TV dials out over TLS to an endpoint you run, authenticates it by certificate fingerprint, sends a bearer token and receives the same stream, so it works behind any NAT and on any network. Build it by copying `firmware/src/pull_config.example.h` to `pull_config.h`. Without that file the firmware builds exactly as before. TLS on the ESP8266 costs CPU: expect roughly 170 KB/s, so busy animations run at single-digit frame rates.
+> - **Known networks** ([docs/networks.md](docs/networks.md)): the TV remembers up to five Wi-Fi networks and joins whichever is in range. `/wifi` can add a network for later without switching to it.
+>
+> Changes are described in the commits on top of upstream. Licensed GPL-3.0-or-later like upstream.
+
 ## Features
 
 - **Live screen at about 10 frames per second.** The host renders every frame and sends only the parts that changed. The clock ticks every second and nothing is ever written to the TV's flash while it runs.
