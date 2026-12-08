@@ -2,9 +2,9 @@
 
 Normally a host connects to the TV. With pull mode the TV connects out instead, so it works on any network that can reach the endpoint.
 
-Copy `firmware/src/pull_config.example.h` to `firmware/src/pull_config.h` and fill it in; the file is ignored by git because it holds the token. Without it the firmware builds without pull mode.
+The fingerprint comes from `openssl x509 -in cert.pem -noout -fingerprint -sha1`. Copy `firmware/src/pull_config.example.h` to `firmware/src/pull_config.h` and fill it in; the file is ignored by git because it holds the token. Without it the firmware builds without pull mode.
 
-With nothing connected, the TV opens a TLS 1.2 connection to `PULL_HOST:PULL_PORT`, accepting the server only if it presents the key in `PULL_KEY_PEM` (an EC P-256 public key; the certificate's name and dates are not checked). It sends
+With nothing connected, the TV opens a TLS 1.2 connection to `PULL_HOST:PULL_PORT`, accepting the server only if its certificate has the SHA-1 fingerprint `PULL_CERT_FP` (an EC P-256 certificate; self-signed is fine, its name and dates are not checked). Pinning the bare public key with `setKnownKey` fails the key-exchange signature check on the ESP8266 core. It sends
 
     GET <PULL_PATH> HTTP/1.1
     Authorization: Bearer <PULL_TOKEN>

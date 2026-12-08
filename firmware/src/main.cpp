@@ -17,6 +17,10 @@
 #include <ESP8266WebServer.h>
 #include <ESP8266mDNS.h>
 #include <SPI.h>
+#include <EEPROM.h>
+extern "C" {
+#include <user_interface.h>
+}
 #if __has_include("pull_config.h")
 #include "pull_config.h"          // PULL_HOST, PULL_PORT, PULL_PATH, PULL_TOKEN, PULL_KEY_PEM
 #include <WiFiClientSecure.h>
@@ -42,7 +46,9 @@ constexpr uint8_t DEFAULT_BACKLIGHT = 160;
 constexpr uint32_t MAINTENANCE_WINDOW_MS = 10UL * 60UL * 1000UL;   // firmware upload and WiFi change after power-on
 constexpr uint32_t HOST_SILENT_MS = 15UL * 1000UL;          // drop a host that sends nothing
 constexpr uint32_t IDLE_SCREEN_MS = 2UL * 60UL * 1000UL;      // host silent this long: show the IP
-constexpr uint32_t WIFI_JOIN_MS = 30UL * 1000UL;
+constexpr uint32_t WIFI_JOIN_MS = 15UL * 1000UL;                 // per known network in range
+constexpr uint32_t WIFI_JOIN_HIDDEN_MS = 8UL * 1000UL;           // per known network not seen in the scan
+constexpr uint32_t WIFI_JOIN_TOTAL_MS = 60UL * 1000UL;
 constexpr uint32_t WIFI_RETRY_MS = 30UL * 1000UL;
 constexpr uint32_t SETUP_RETRY_EVERY_MS = 2UL * 60UL * 1000UL;   // setup mode: try the saved network again
 constexpr uint32_t SETUP_RETRY_FOR_MS = 15UL * 1000UL;
@@ -67,14 +73,25 @@ constexpr uint32_t PULL_IDLE_RETRY_MS = 2UL * 1000UL;     // sender had nothing 
 constexpr uint32_t PULL_RETRY_MS = 1UL * 1000UL;          // after a session or a failed connect
 constexpr uint32_t PULL_REFUSED_RETRY_MS = 15UL * 1000UL;  // wrong token or path
 BearSSL::WiFiClientSecure hostSecure;
-BearSSL::PublicKey* pullKey = nullptr;
 uint32_t nextPullMs = 0;
-String pullResult = "waiting";   // shown on the status page
+String pullResult = "waiting";   // last answer, shown on the status page
 #endif
 
 bool setupMode = false;
-String savedSsid;                    // network stored in the SDK config at boot
-String savedPass;
+
+// Known networks, most recently used first, kept in the EEPROM sector (the stock file system is untouched).
+struct KnownNetwork {
+  char ssid[33];
+  char pass[65];
+};
+constexpr size_t MAX_KNOWN = 5;
+constexpr uint32_t KNOWN_MAGIC = 0x314C5453;   // "STL1"
+constexpr size_t KNOWN_BYTES = 8 + MAX_KNOWN * sizeof(KnownNetwork) + 4;
+KnownNetwork known[MAX_KNOWN];
+size_t knownCount = 0;
+int currentKnown = -1;               // index joined at boot, for the status page
+void knownRemember(const String& ssid, const String& pass);
+void knownForget(size_t index);
 uint8_t backlight = DEFAULT_BACKLIGHT;
 uint32_t lastFrameMs = 0;
 uint32_t framesShown = 0;
@@ -277,18 +294,21 @@ void startMessage() {
 }
 
 #ifdef PULL_ENABLED
-// With nothing connected, dial the configured endpoint: TLS to a pinned key, then a bearer token. The
-// sender answers 200 and streams the usual messages, or 204 when it has nothing to show.
+// With nothing connected, dial the configured endpoint over TLS, then send a bearer token. The sender
+// answers 200 and streams the usual messages, or 204 when it has nothing to show. The server is
+// authenticated by the SHA-1 fingerprint of its certificate; dates are not checked. (Pinning the bare
+// public key through setKnownKey fails the key-exchange signature check on this core.)
 void pullHost() {
   if (setupMode || WiFi.status() != WL_CONNECTED || static_cast<int32_t>(millis() - nextPullMs) < 0) return;
   nextPullMs = millis() + PULL_RETRY_MS;
-  if (!pullKey) pullKey = new BearSSL::PublicKey(PULL_KEY_PEM);
+  static const uint16_t suite[] = {0xCCA9};   // ECDHE-ECDSA-CHACHA20-POLY1305: no AES hardware here
   hostSecure.stop();
-  hostSecure.setKnownKey(pullKey);
   hostSecure.setBufferSizes(1024, 512);
   hostSecure.setTimeout(6000);
+  hostSecure.setCiphers(suite, 1);
+  hostSecure.setFingerprint(PULL_CERT_FP);
   if (!hostSecure.connect(PULL_HOST, PULL_PORT)) {
-    pullResult = String(F("connect failed, SSL error ")) + hostSecure.getLastSSLError();
+    pullResult = String(F("SSL error ")) + hostSecure.getLastSSLError();
     nextPullMs = millis() + PULL_REFUSED_RETRY_MS;   // a blocked connect also stalls the web page
     return;
   }
@@ -447,6 +467,11 @@ void handleStatus() {
   s += F("SmallTV Live " FW_VERSION "\n");
   s += F("mode: "); s += setupMode ? F("setup access point") : F("station"); s += '\n';
   s += F("ip: "); s += setupMode ? WiFi.softAPIP().toString() : WiFi.localIP().toString(); s += '\n';
+  if (knownCount > 0) {
+    s += F("known networks:");
+    for (size_t i = 0; i < knownCount; i++) { s += i ? F(", ") : F(" "); s += known[i].ssid; }
+    s += '\n';
+  }
   if (!setupMode) {
     s += F("ssid: "); s += WiFi.SSID(); s += '\n';
     s += F("rssi: "); s += WiFi.RSSI(); s += F(" dBm\n");
@@ -454,6 +479,7 @@ void handleStatus() {
   s += F("host: "); s += (hostRef() && hostRef().connected()) ? hostRef().remoteIP().toString() : String(F("none")); s += '\n';
 #ifdef PULL_ENABLED
   s += F("pull: " PULL_HOST ":" STR(PULL_PORT) ", last answer: "); s += pullResult; s += '\n';
+  s += F("largest free block: "); s += ESP.getMaxFreeBlockSize(); s += '\n';
 #endif
   s += F("frames: "); s += framesShown; s += '\n';
   s += F("bytes received: "); s += bytesIn; s += '\n';
@@ -492,9 +518,21 @@ void sendWifiForm() {
   }
   WiFi.scanDelete();
   page += F("</datalist></p><p>Password<br><input name=p type=password maxlength=64 style='width:100%'></p>"
-            "<p><button>Save and restart</button></p>"
+            "<p><button>Save and join now</button> <button name=later value=1 formnovalidate>Add for later</button></p>"
             "<p style='font-size:13px;color:#666'>If the TV can't join the network, it opens the SmallTV-Live "
-            "network again after 30 seconds.</p></form>");
+            "network again after 30 seconds. \"Add for later\" only stores the network.</p></form>");
+  if (knownCount > 0) {
+    page += String(F("<form method=post action='/wifi?t=")) + formToken +
+            F("' style='font:16px system-ui,sans-serif;max-width:320px;margin:0 auto 40px'><p>Known networks<br><select name=f>");
+    for (size_t i = 0; i < knownCount; i++) {
+      page += F("<option value=");
+      page += i;
+      page += '>';
+      page += htmlEscape(known[i].ssid);
+      page += F("</option>");
+    }
+    page += F("</select> <button>Forget</button></p></form>");
+  }
   web.send(200, F("text/html; charset=utf-8"), page);
 }
 
@@ -511,10 +549,20 @@ void handleWifi() {
     web.send(403, F("text/plain"), F("Request refused: reload the page and try again."));
     return;
   }
+  if (web.hasArg("f")) {                // forget a known network
+    knownForget(static_cast<size_t>(web.arg("f").toInt()));
+    web.send(200, F("text/plain"), F("Forgotten."));
+    return;
+  }
   const String ssid = web.arg("s");
   const String pass = web.arg("p");
   if (ssid.length() == 0 || ssid.length() > 32 || pass.length() > 64 || (pass.length() > 0 && pass.length() < 8)) {
     web.send(400, F("text/plain"), F("Invalid network name or password (WPA passwords are 8 to 64 characters)."));
+    return;
+  }
+  knownRemember(ssid, pass);
+  if (web.hasArg("later")) {            // keep it for when that network is in range, and stay where we are
+    web.send(200, F("text/plain"), F("Saved. The TV joins it whenever it starts where that network is in range."));
     return;
   }
   web.send(200, F("text/plain"), F("Saved. The TV restarts and joins the new network."));
@@ -587,17 +635,118 @@ void handleUpdateDone() {
 
 // ------------------------------------------------------------------ WiFi
 
+uint32_t knownChecksum() {
+  uint32_t sum = 0x811C9DC5;
+  const uint8_t* bytes = reinterpret_cast<const uint8_t*>(known);
+  for (size_t i = 0; i < sizeof(known); i++) sum = (sum ^ bytes[i]) * 16777619u;
+  return sum ^ static_cast<uint32_t>(knownCount);
+}
+
+void knownSave() {
+  EEPROM.put(0, KNOWN_MAGIC);
+  EEPROM.put(4, static_cast<uint32_t>(knownCount));
+  EEPROM.put(8, known);
+  EEPROM.put(8 + sizeof(known), knownChecksum());
+  EEPROM.commit();
+}
+
+void knownLoad() {
+  EEPROM.begin(KNOWN_BYTES);
+  uint32_t magic = 0, count = 0, sum = 0;
+  EEPROM.get(0, magic);
+  EEPROM.get(4, count);
+  EEPROM.get(8, known);
+  EEPROM.get(8 + sizeof(known), sum);
+  knownCount = count <= MAX_KNOWN ? count : 0;
+  if (magic != KNOWN_MAGIC || count > MAX_KNOWN || sum != knownChecksum()) {
+    knownCount = 0;
+    memset(known, 0, sizeof(known));
+  }
+  for (size_t i = 0; i < MAX_KNOWN; i++) {   // never trust stored strings to be terminated
+    known[i].ssid[sizeof(known[i].ssid) - 1] = 0;
+    known[i].pass[sizeof(known[i].pass) - 1] = 0;
+  }
+}
+
+int knownFind(const char* ssid) {
+  for (size_t i = 0; i < knownCount; i++) if (strcmp(known[i].ssid, ssid) == 0) return i;
+  return -1;
+}
+
+// Put a network first, replacing its password if it is already known. Writes flash only on a change.
+void knownRemember(const String& ssid, const String& pass) {
+  const int at = knownFind(ssid.c_str());
+  if (at == 0 && pass == known[0].pass) return;
+  KnownNetwork entry{};
+  strlcpy(entry.ssid, ssid.c_str(), sizeof(entry.ssid));
+  strlcpy(entry.pass, pass.c_str(), sizeof(entry.pass));
+  size_t last = at >= 0 ? at : (knownCount < MAX_KNOWN ? knownCount++ : MAX_KNOWN - 1);
+  for (size_t i = last; i > 0; i--) known[i] = known[i - 1];
+  known[0] = entry;
+  knownSave();
+}
+
+// First boot with an empty list: adopt the network stored in the SDK config (the one used so far), so
+// updating from the single-network firmware keeps the TV online. Once there is a list, it is the list that counts.
+void knownLearnFromSdk() {
+  if (knownCount > 0) return;
+  station_config sdk{};
+  if (!wifi_station_get_config_default(&sdk) || sdk.ssid[0] == 0) return;
+  char ssid[33]{}, pass[65]{};
+  memcpy(ssid, sdk.ssid, 32);
+  memcpy(pass, sdk.password, 64);
+  strlcpy(known[knownCount].ssid, ssid, sizeof(known[0].ssid));
+  strlcpy(known[knownCount].pass, pass, sizeof(known[0].pass));
+  knownCount++;
+  knownSave();
+}
+
+void knownForget(size_t index) {
+  if (index >= knownCount) return;
+  for (size_t i = index; i + 1 < knownCount; i++) known[i] = known[i + 1];
+  memset(&known[--knownCount], 0, sizeof(known[0]));
+  knownSave();
+}
+
+// Join the first known network that works: those in range first (most recent first), then the rest, since
+// a hidden network doesn't show up in a scan. Returns the index, or -1.
+int joinKnownNetwork() {
+  WiFi.disconnect();
+  const int found = WiFi.scanNetworks();
+  const uint32_t begin = millis();
+  for (int round = 0; round < 2; round++) {
+    for (size_t i = 0; i < knownCount; i++) {
+      bool visible = false;
+      for (int n = 0; n < found && !visible; n++) visible = WiFi.SSID(n) == known[i].ssid;
+      if ((round == 0) != visible) continue;
+      if (millis() - begin > WIFI_JOIN_TOTAL_MS) break;
+      WiFi.begin(known[i].ssid, known[i].pass);
+      const uint32_t attempt = millis();
+      while (WiFi.status() != WL_CONNECTED && millis() - attempt < (round == 0 ? WIFI_JOIN_MS : WIFI_JOIN_HIDDEN_MS)) delay(250);
+      if (WiFi.status() == WL_CONNECTED) {
+        WiFi.scanDelete();
+        return i;
+      }
+    }
+  }
+  WiFi.scanDelete();
+  return -1;
+}
+
 void startWifi() {
   WiFi.persistent(false);             // don't rewrite the stored config on every boot
   WiFi.mode(WIFI_STA);
   WiFi.hostname(HOSTNAME);
-  WiFi.begin();                       // credentials stored in the SDK config
-  savedSsid = WiFi.SSID();
-  savedPass = WiFi.psk();
-  const uint32_t start = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - start < WIFI_JOIN_MS) delay(250);
+  knownLoad();
+  knownLearnFromSdk();                // the network stored in the SDK config, as before
+  currentKnown = joinKnownNetwork();
+  if (currentKnown > 0) {
+    const KnownNetwork joined = known[currentKnown];   // most recently used first from now on
+    knownRemember(joined.ssid, joined.pass);
+    currentKnown = 0;
+  }
   if (WiFi.status() != WL_CONNECTED) {
-    // Setup mode. The saved network is still retried now and then (see retrySavedNetwork), so a TV that
+    // Setup mode. The known networks are still retried now and then (see retryKnownNetworks), so a TV that
     // booted before the router after a power cut goes back to normal on its own.
     setupMode = true;
     wifi_station_disconnect();
@@ -608,16 +757,18 @@ void startWifi() {
   WiFi.setSleepMode(WIFI_NONE_SLEEP);   // lower latency while streaming
 }
 
-// In setup mode, try the saved network for 15 s every 2 minutes; restart into normal mode once it works.
-// Between attempts the station is idle so phones connected to the setup network aren't disturbed.
-void retrySavedNetwork() {
+// In setup mode, try one known network for 15 s every 2 minutes, in turn; restart into normal mode once one
+// works. Between attempts the station is idle so phones connected to the setup network aren't disturbed.
+void retryKnownNetworks() {
   static uint32_t attemptStart = 0;
   static bool attempting = false;
-  if (savedSsid.length() == 0) return;
+  static size_t next = 0;
+  if (knownCount == 0) return;
   if (!attempting && millis() - attemptStart > SETUP_RETRY_EVERY_MS) {
     attempting = true;
     attemptStart = millis();
-    WiFi.begin(savedSsid.c_str(), savedPass.c_str());
+    const KnownNetwork& network = known[next++ % knownCount];
+    WiFi.begin(network.ssid, network.pass);
   } else if (attempting && WiFi.status() == WL_CONNECTED) {
     ESP.restart();
   } else if (attempting && millis() - attemptStart > SETUP_RETRY_FOR_MS) {
@@ -668,7 +819,7 @@ void loop() {
     streamedSinceIdle = false;
   }
 
-  if (setupMode) retrySavedNetwork();
+  if (setupMode) retryKnownNetworks();
   static uint32_t lastRetry = 0;
   if (!setupMode && WiFi.status() != WL_CONNECTED && millis() - lastRetry > WIFI_RETRY_MS) {
     lastRetry = millis();

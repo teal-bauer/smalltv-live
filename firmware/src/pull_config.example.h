@@ -5,5 +5,5 @@
 #define PULL_PORT 7779
 #define PULL_PATH "/geektv/stream"
 #define PULL_TOKEN "replace-with-at-least-32-random-characters"
-// Public key of the endpoint's certificate (EC P-256). The certificate itself is not checked.
-#define PULL_KEY_PEM "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----\n"
+// SHA-1 fingerprint of the endpoint certificate (EC P-256, self-signed is fine), as hex pairs
+#define PULL_CERT_FP "00 11 22 33 44 55 66 77 88 99 aa bb cc dd ee ff 00 11 22 33"
