@@ -17,6 +17,11 @@
 #include <ESP8266WebServer.h>
 #include <ESP8266mDNS.h>
 #include <SPI.h>
+#if __has_include("pull_config.h")
+#include "pull_config.h"          // PULL_HOST, PULL_PORT, PULL_PATH, PULL_TOKEN, PULL_KEY_PEM
+#include <WiFiClientSecure.h>
+#define PULL_ENABLED
+#endif
 
 #ifndef FW_VERSION
 #define FW_VERSION "1.0.0"
@@ -52,7 +57,20 @@ constexpr uint16_t COLOR_AMBER = 0xFD20;
 
 ESP8266WebServer web(80);
 WiFiServer streamServer(STREAM_PORT);
-WiFiClient host;
+WiFiClient hostPlain;
+WiFiClient* hostConn = &hostPlain;   // the connection currently serving as host
+inline WiFiClient& hostRef() { return *hostConn; }
+#define STR_(x) #x
+#define STR(x) STR_(x)
+#ifdef PULL_ENABLED
+constexpr uint32_t PULL_IDLE_RETRY_MS = 2UL * 1000UL;     // sender had nothing to show
+constexpr uint32_t PULL_RETRY_MS = 1UL * 1000UL;          // after a session or a failed connect
+constexpr uint32_t PULL_REFUSED_RETRY_MS = 15UL * 1000UL;  // wrong token or path
+BearSSL::WiFiClientSecure hostSecure;
+BearSSL::PublicKey* pullKey = nullptr;
+uint32_t nextPullMs = 0;
+String pullResult = "waiting";   // shown on the status page
+#endif
 
 bool setupMode = false;
 String savedSsid;                    // network stored in the SDK config at boot
@@ -204,7 +222,7 @@ void resetStream() {
 }
 
 void dropHost() {
-  host.stop();
+  hostRef().stop();
   resetStream();
 }
 
@@ -233,7 +251,7 @@ void startMessage() {
       return;
     case 'F':
       if (payloadLeft != 0) { dropHost(); return; }
-      host.write('K');
+      hostRef().write('K');
       framesShown++;
       lastFrameMs = millis();
       streamedSinceIdle = true;
@@ -258,18 +276,61 @@ void startMessage() {
   }
 }
 
+#ifdef PULL_ENABLED
+// With nothing connected, dial the configured endpoint: TLS to a pinned key, then a bearer token. The
+// sender answers 200 and streams the usual messages, or 204 when it has nothing to show.
+void pullHost() {
+  if (setupMode || WiFi.status() != WL_CONNECTED || static_cast<int32_t>(millis() - nextPullMs) < 0) return;
+  nextPullMs = millis() + PULL_RETRY_MS;
+  if (!pullKey) pullKey = new BearSSL::PublicKey(PULL_KEY_PEM);
+  hostSecure.stop();
+  hostSecure.setKnownKey(pullKey);
+  hostSecure.setBufferSizes(1024, 512);
+  hostSecure.setTimeout(6000);
+  if (!hostSecure.connect(PULL_HOST, PULL_PORT)) {
+    pullResult = String(F("connect failed, SSL error ")) + hostSecure.getLastSSLError();
+    nextPullMs = millis() + PULL_REFUSED_RETRY_MS;   // a blocked connect also stalls the web page
+    return;
+  }
+  hostSecure.print(F("GET " PULL_PATH " HTTP/1.1\r\nHost: " PULL_HOST "\r\nAuthorization: Bearer " PULL_TOKEN
+                     "\r\nConnection: close\r\n\r\n"));
+  const String status = hostSecure.readStringUntil('\n');
+  for (int i = 0; i < 16; i++) {                // skip the response headers
+    const String line = hostSecure.readStringUntil('\n');
+    if (line.length() <= 1) break;
+  }
+  pullResult = status;
+  pullResult.trim();
+  if (!status.startsWith(F("HTTP/1.1 200"))) {
+    nextPullMs = millis() + (status.startsWith(F("HTTP/1.1 204")) ? PULL_IDLE_RETRY_MS : PULL_REFUSED_RETRY_MS);
+    hostSecure.stop();
+    return;
+  }
+  hostSecure.setNoDelay(true);
+  hostConn = &hostSecure;
+  resetStream();
+  lastRxMs = millis();
+}
+#endif
+
 void pumpStream() {
   // The newest connection wins: a host that reconnects must not be locked out by a stale session.
   WiFiClient incoming = streamServer.accept();
   if (incoming) {
-    if (host) host.stop();
-    host = incoming;
-    host.setNoDelay(true);
+    hostRef().stop();
+    hostConn = &hostPlain;
+    hostPlain = incoming;
+    hostPlain.setNoDelay(true);
     resetStream();
     lastRxMs = millis();
   }
-  if (!host || !host.connected()) {
-    if (host) dropHost();
+#ifdef PULL_ENABLED
+  else if (!hostRef().connected()) {
+    pullHost();
+  }
+#endif
+  if (!hostRef() || !hostRef().connected()) {
+    if (hostRef()) dropHost();
     return;
   }
   if (millis() - lastRxMs > HOST_SILENT_MS) {   // half-open or hung connection
@@ -279,11 +340,11 @@ void pumpStream() {
 
   // Bounded work per loop() so the web server and WiFi stack keep running.
   for (int i = 0; i < 32; i++) {
-    const int available = host.available();
+    const int available = hostRef().available();
     if (available <= 0) return;
 
     if (streamState == StreamState::Header) {
-      const int n = host.read(header + headerFill, min(static_cast<size_t>(available), HEADER_SIZE - headerFill));
+      const int n = hostRef().read(header + headerFill, min(static_cast<size_t>(available), HEADER_SIZE - headerFill));
       if (n <= 0) return;
       headerFill += n;
       bytesIn += n;
@@ -296,7 +357,7 @@ void pumpStream() {
     }
 
     const size_t want = min(static_cast<size_t>(available), min(static_cast<size_t>(payloadLeft), sizeof(rxBuffer)));
-    const int n = host.read(rxBuffer, want);
+    const int n = hostRef().read(rxBuffer, want);
     if (n <= 0) return;
     payloadLeft -= n;
     bytesIn += n;
@@ -390,7 +451,10 @@ void handleStatus() {
     s += F("ssid: "); s += WiFi.SSID(); s += '\n';
     s += F("rssi: "); s += WiFi.RSSI(); s += F(" dBm\n");
   }
-  s += F("host: "); s += (host && host.connected()) ? host.remoteIP().toString() : String(F("none")); s += '\n';
+  s += F("host: "); s += (hostRef() && hostRef().connected()) ? hostRef().remoteIP().toString() : String(F("none")); s += '\n';
+#ifdef PULL_ENABLED
+  s += F("pull: " PULL_HOST ":" STR(PULL_PORT) ", last answer: "); s += pullResult; s += '\n';
+#endif
   s += F("frames: "); s += framesShown; s += '\n';
   s += F("bytes received: "); s += bytesIn; s += '\n';
   s += F("backlight: "); s += backlight; s += '\n';

@@ -16,3 +16,4 @@ config.toml
 preview.png
 *.log
 .DS_Store
+firmware/src/pull_config.h
