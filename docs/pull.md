@@ -12,3 +12,9 @@ With nothing connected, the TV opens a TLS 1.2 connection to `PULL_HOST:PULL_POR
 and treats `200` as the stream described in [protocol.md](protocol.md), sent over the same connection, with the `K` acknowledgements written back to it. `204` means the endpoint has nothing to show: the TV asks again after two seconds. Any other answer is retried after 15 seconds, and so is a failed connection. The TV keeps listening on port 7777, and a host that connects there takes over.
 
 The server should send small TLS records (the TV's receive buffer is 1 KB) and prefer ChaCha20-Poly1305, which is much cheaper than AES on this chip. The status page shows the last answer after `pull:`.
+
+## Tuning
+
+The endpoint can change four settings with an `X-Tune: rx=4096 tx=512 suite=0 iters=64` response header (also on `204`): the TLS receive and send buffer sizes, the one cipher suite offered (`0` ChaCha20-Poly1305, `1` AES-128-GCM), and how many reads one `loop()` pass may do. A change makes the TV reconnect at once. Settings last until the next restart, and keys that are left out keep their current value. The sender's `--serve-tune-file` sends the file's content this way and uses its `chunk=` value as the TLS write size.
+
+Measured on a unit at 24 ms round trip and on the same LAN, with the animation the sender renders (about 25 KB per frame): buffer sizes, write sizes and `iters` made no difference (10 to 11.5 frames per second at home), AES-128-GCM was slower (7 to 8), and over a 24 ms internet path the receiver's TCP window limited throughput to 6 to 7 frames per second. Software crypto on the chip is the limit, so the defaults stay.

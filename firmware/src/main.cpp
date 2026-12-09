@@ -66,6 +66,7 @@ WiFiServer streamServer(STREAM_PORT);
 WiFiClient hostPlain;
 WiFiClient* hostConn = &hostPlain;   // the connection currently serving as host
 inline WiFiClient& hostRef() { return *hostConn; }
+uint8_t streamIters = 32;           // reads per loop() pass; the endpoint may tune it (see PullTune)
 #define STR_(x) #x
 #define STR(x) STR_(x)
 #ifdef PULL_ENABLED
@@ -75,6 +76,34 @@ constexpr uint32_t PULL_REFUSED_RETRY_MS = 15UL * 1000UL;  // wrong token or pat
 BearSSL::WiFiClientSecure hostSecure;
 uint32_t nextPullMs = 0;
 String pullResult = "waiting";   // last answer, shown on the status page
+
+// Settings the endpoint may change at run time with an "X-Tune: rx=4096 tx=512 suite=0 iters=64" response
+// header: TLS receive and send buffer sizes, the one cipher suite offered (0 ChaCha20, 1 AES-128-GCM), and
+// how many reads one loop() pass may do. They last until the next restart, so the defaults always return.
+struct PullTune {
+  uint16_t rx = 1024;
+  uint16_t tx = 512;
+  uint8_t suite = 0;
+  uint8_t iters = 32;
+};
+PullTune pullTune;
+
+long tuneValue(const String& line, const char* key, long current, long low, long high) {
+  const int at = line.indexOf(key);
+  if (at < 0) return current;
+  return constrain(line.substring(at + strlen(key)).toInt(), low, high);
+}
+
+// Returns true when the line changed something.
+bool applyTune(const String& line) {
+  const PullTune before = pullTune;
+  pullTune.rx = tuneValue(line, "rx=", pullTune.rx, 512, 8192);
+  pullTune.tx = tuneValue(line, "tx=", pullTune.tx, 512, 2048);
+  pullTune.suite = tuneValue(line, "suite=", pullTune.suite, 0, 1);
+  pullTune.iters = tuneValue(line, "iters=", pullTune.iters, 8, 255);
+  streamIters = pullTune.iters;
+  return before.rx != pullTune.rx || before.tx != pullTune.tx || before.suite != pullTune.suite || before.iters != pullTune.iters;
+}
 #endif
 
 bool setupMode = false;
@@ -301,11 +330,11 @@ void startMessage() {
 void pullHost() {
   if (setupMode || WiFi.status() != WL_CONNECTED || static_cast<int32_t>(millis() - nextPullMs) < 0) return;
   nextPullMs = millis() + PULL_RETRY_MS;
-  static const uint16_t suite[] = {0xCCA9};   // ECDHE-ECDSA-CHACHA20-POLY1305: no AES hardware here
+  static const uint16_t suites[] = {0xCCA9, 0xC02B};   // ECDHE-ECDSA with ChaCha20-Poly1305 / AES-128-GCM
   hostSecure.stop();
-  hostSecure.setBufferSizes(1024, 512);
+  hostSecure.setBufferSizes(pullTune.rx, pullTune.tx);
   hostSecure.setTimeout(6000);
-  hostSecure.setCiphers(suite, 1);
+  hostSecure.setCiphers(&suites[pullTune.suite], 1);
   hostSecure.setFingerprint(PULL_CERT_FP);
   if (!hostSecure.connect(PULL_HOST, PULL_PORT)) {
     pullResult = String(F("SSL error ")) + hostSecure.getLastSSLError();
@@ -315,12 +344,19 @@ void pullHost() {
   hostSecure.print(F("GET " PULL_PATH " HTTP/1.1\r\nHost: " PULL_HOST "\r\nAuthorization: Bearer " PULL_TOKEN
                      "\r\nConnection: close\r\n\r\n"));
   const String status = hostSecure.readStringUntil('\n');
+  bool retune = false;
   for (int i = 0; i < 16; i++) {                // skip the response headers
     const String line = hostSecure.readStringUntil('\n');
     if (line.length() <= 1) break;
+    if (line.startsWith(F("X-Tune:"))) retune = applyTune(line) || retune;
   }
   pullResult = status;
   pullResult.trim();
+  if (retune) {                                 // reconnect right away with the new settings
+    hostSecure.stop();
+    nextPullMs = millis();
+    return;
+  }
   if (!status.startsWith(F("HTTP/1.1 200"))) {
     nextPullMs = millis() + (status.startsWith(F("HTTP/1.1 204")) ? PULL_IDLE_RETRY_MS : PULL_REFUSED_RETRY_MS);
     hostSecure.stop();
@@ -359,7 +395,7 @@ void pumpStream() {
   }
 
   // Bounded work per loop() so the web server and WiFi stack keep running.
-  for (int i = 0; i < 32; i++) {
+  for (int i = 0; i < streamIters; i++) {
     const int available = hostRef().available();
     if (available <= 0) return;
 
@@ -479,6 +515,8 @@ void handleStatus() {
   s += F("host: "); s += (hostRef() && hostRef().connected()) ? hostRef().remoteIP().toString() : String(F("none")); s += '\n';
 #ifdef PULL_ENABLED
   s += F("pull: " PULL_HOST ":" STR(PULL_PORT) ", last answer: "); s += pullResult; s += '\n';
+  s += F("tune: rx="); s += pullTune.rx; s += F(" tx="); s += pullTune.tx; s += F(" suite="); s += pullTune.suite;
+  s += F(" iters="); s += pullTune.iters; s += '\n';
   s += F("largest free block: "); s += ESP.getMaxFreeBlockSize(); s += '\n';
 #endif
   s += F("frames: "); s += framesShown; s += '\n';
