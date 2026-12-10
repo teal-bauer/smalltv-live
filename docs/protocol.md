@@ -16,6 +16,7 @@ The payload follows the header directly.
 | Type | Meaning | Payload |
 |---|---|---|
 | `R` | Rectangle of pixels at (x, y), width x height | exactly `width * height * 2` bytes of RGB565, big endian (high byte first), row by row |
+| `Z` | Rectangle as in `R`, compressed | one LZ4 block (no frame header) that decompresses to exactly `width * height * 2` bytes, at most 2400. Only sent to a receiver that announced `X-Caps: lz4` (pull mode); receivers that don't know `Z` close the connection |
 | `F` | End of frame | none. The TV answers with one byte, `K`, once every earlier message has reached the panel |
 | `B` | Backlight level `x` (0 to 255) | none |
 | `C` | Panel command `x` | parameter bytes. Only `0x20`/`0x21` (inversion off/on, no parameters) and `0x36` (memory access control, one byte) are accepted |

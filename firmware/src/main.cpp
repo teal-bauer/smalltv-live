@@ -17,6 +17,7 @@
 #include <ESP8266WebServer.h>
 #include <ESP8266mDNS.h>
 #include <SPI.h>
+#include "lz4_stream.h"
 #include <EEPROM.h>
 extern "C" {
 #include <user_interface.h>
@@ -249,7 +250,7 @@ void drawStatusScreen() {
 constexpr size_t HEADER_SIZE = 9;
 constexpr size_t MAX_PARAMS = 4;
 
-enum class StreamState { Header, Pixels, Params };
+enum class StreamState { Header, Pixels, Params, Compressed };
 
 StreamState streamState = StreamState::Header;
 uint8_t header[HEADER_SIZE];
@@ -259,6 +260,13 @@ uint8_t panelCmd = 0;
 uint8_t params[MAX_PARAMS];
 size_t paramFill = 0;
 uint8_t rxBuffer[1460];
+
+// 'Z' messages carry a rectangle of at most ZMAX pixel bytes as one LZ4 block; it is decoded into zBuffer
+// and written to the panel once complete.
+constexpr size_t ZMAX = 2400;
+uint8_t zBuffer[ZMAX];
+Lz4Stream zDecoder;
+size_t zBytes = 0;
 
 void resetStream() {
   streamState = StreamState::Header;
@@ -295,6 +303,19 @@ void startMessage() {
       panelWindow(x, y, w, h);
       streamState = StreamState::Pixels;
       return;
+    case 'Z': {
+      const uint32_t pixelBytes = static_cast<uint32_t>(w) * h * 2;
+      // The bound on the compressed size is LZ4's worst case for ZMAX input bytes.
+      if (x + w > WIDTH || y + h > HEIGHT || pixelBytes > ZMAX || payloadLeft == 0 || payloadLeft > ZMAX + ZMAX / 255 + 16) {
+        dropHost();
+        return;
+      }
+      panelWindow(x, y, w, h);
+      zBytes = pixelBytes;
+      zDecoder.begin(zBuffer, zBytes);
+      streamState = StreamState::Compressed;
+      return;
+    }
     case 'F':
       if (payloadLeft != 0) { dropHost(); return; }
       hostRef().write('K');
@@ -342,7 +363,7 @@ void pullHost() {
     return;
   }
   hostSecure.print(F("GET " PULL_PATH " HTTP/1.1\r\nHost: " PULL_HOST "\r\nAuthorization: Bearer " PULL_TOKEN
-                     "\r\nConnection: close\r\n\r\n"));
+                     "\r\nX-Caps: lz4\r\nConnection: close\r\n\r\n"));
   const String status = hostSecure.readStringUntil('\n');
   bool retune = false;
   for (int i = 0; i < 16; i++) {                // skip the response headers
@@ -421,6 +442,14 @@ void pumpStream() {
 
     if (streamState == StreamState::Pixels) {
       SPI.writeBytes(rxBuffer, n);
+    } else if (streamState == StreamState::Compressed) {
+      for (int k = 0; k < n; k++) {
+        if (!zDecoder.feed(rxBuffer[k])) { dropHost(); return; }
+      }
+      if (payloadLeft == 0) {
+        if (!zDecoder.complete()) { dropHost(); return; }
+        SPI.writeBytes(zBuffer, zBytes);
+      }
     } else {
       for (int k = 0; k < n && paramFill < MAX_PARAMS; k++) params[paramFill++] = rxBuffer[k];
       if (payloadLeft == 0) {
