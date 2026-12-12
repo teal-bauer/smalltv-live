@@ -128,6 +128,10 @@ uint32_t framesShown = 0;
 uint32_t bytesIn = 0;
 uint32_t lastRxMs = 0;
 bool streamedSinceIdle = false;
+bool partialFrame = false;
+#ifdef PULL_ENABLED
+uint32_t pullStallSince = 0;
+#endif
 
 // Firmware upload state
 bool updateRejected = false;
@@ -269,6 +273,12 @@ Lz4Stream zDecoder;
 size_t zBytes = 0;
 
 void resetStream() {
+  // The panel retains unfinished writes even if the first frame never reached F.
+  if (partialFrame) {
+    drawStatusScreen();
+    partialFrame = false;
+    streamedSinceIdle = false;
+  }
   streamState = StreamState::Header;
   headerFill = 0;
   payloadLeft = 0;
@@ -319,6 +329,10 @@ void startMessage() {
     case 'F':
       if (payloadLeft != 0) { dropHost(); return; }
       hostRef().write('K');
+      partialFrame = false;
+#ifdef PULL_ENABLED
+      pullStallSince = 0;
+#endif
       framesShown++;
       lastFrameMs = millis();
       streamedSinceIdle = true;
@@ -378,7 +392,19 @@ void pullHost() {
     nextPullMs = millis();
     return;
   }
-  if (!status.startsWith(F("HTTP/1.1 200"))) {
+  // Reassociate if TLS succeeds repeatedly but even the first frame stalls.
+  const bool streaming = status.startsWith(F("HTTP/1.1 200"));
+  if (!streaming && pullResult.length()) {
+    pullStallSince = 0;
+  } else if (!pullStallSince) {
+    pullStallSince = millis();
+  } else if (millis() - pullStallSince > IDLE_SCREEN_MS) {
+    pullStallSince = 0;
+    hostSecure.stop();
+    WiFi.reconnect();
+    return;
+  }
+  if (!streaming) {
     nextPullMs = millis() + (status.startsWith(F("HTTP/1.1 204")) ? PULL_IDLE_RETRY_MS : PULL_REFUSED_RETRY_MS);
     hostSecure.stop();
     return;
@@ -400,12 +426,12 @@ void pumpStream() {
     hostPlain.setNoDelay(true);
     resetStream();
     lastRxMs = millis();
-  }
+  } else if (!hostRef().connected()) {
+    if (partialFrame) resetStream();
 #ifdef PULL_ENABLED
-  else if (!hostRef().connected()) {
     pullHost();
-  }
 #endif
+  }
   if (!hostRef() || !hostRef().connected()) {
     if (hostRef()) dropHost();
     return;
@@ -441,6 +467,7 @@ void pumpStream() {
     lastRxMs = millis();
 
     if (streamState == StreamState::Pixels) {
+      partialFrame = true;
       SPI.writeBytes(rxBuffer, n);
     } else if (streamState == StreamState::Compressed) {
       for (int k = 0; k < n; k++) {
@@ -448,6 +475,7 @@ void pumpStream() {
       }
       if (payloadLeft == 0) {
         if (!zDecoder.complete()) { dropHost(); return; }
+        partialFrame = true;
         SPI.writeBytes(zBuffer, zBytes);
       }
     } else {
@@ -882,7 +910,7 @@ void loop() {
 
   if (streamedSinceIdle && millis() - lastFrameMs > IDLE_SCREEN_MS) {
     dropHost();
-    drawStatusScreen();
+    if (streamedSinceIdle) drawStatusScreen();
     streamedSinceIdle = false;
   }
 
