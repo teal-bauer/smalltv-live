@@ -377,7 +377,9 @@ void pullHost() {
     return;
   }
   hostSecure.print(F("GET " PULL_PATH " HTTP/1.1\r\nHost: " PULL_HOST "\r\nAuthorization: Bearer " PULL_TOKEN
-                     "\r\nX-Caps: lz4\r\nConnection: close\r\n\r\n"));
+                     "\r\nX-Caps: lz4\r\nX-Display-ID: "));
+  hostSecure.print(WiFi.macAddress());
+  hostSecure.print(F("\r\nConnection: close\r\n\r\n"));
   const String status = hostSecure.readStringUntil('\n');
   bool retune = false;
   for (int i = 0; i < 16; i++) {                // skip the response headers
